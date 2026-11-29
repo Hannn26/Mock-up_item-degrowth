@@ -82,14 +82,21 @@ def _load_local(path_2025: str, path_2026: str, mtime_25: float, mtime_26: float
     return process_yoy_degrowth(load_file(Path(path_2025)), load_file(Path(path_2026)))
 
 
+def _drop_trailing_total_row(df: pd.DataFrame, filename: str) -> pd.DataFrame:
+    """Drop empty trailing rows and the last Total row from uploaded Excel tables."""
+    out = df.dropna(how="all").reset_index(drop=True)
+    if filename.lower().endswith((".xlsx", ".xls")) and len(out) > 1:
+        out = out.iloc[:-1].reset_index(drop=True)
+    return out
+
+
 @st.cache_data(show_spinner="Memproses 2 file yang diunggah...")
 def _load_uploaded(b25: bytes, n25: str, b26: bytes, n26: str, digest: str) -> pd.DataFrame:
     f25, f26 = io.BytesIO(b25), io.BytesIO(b26)
     f25.name, f26.name = n25, n26
-    return process_yoy_degrowth(
-        load_file(f25, drop_last_row=True),
-        load_file(f26, drop_last_row=True),
-    )
+    df_25 = _drop_trailing_total_row(load_file(f25), n25)
+    df_26 = _drop_trailing_total_row(load_file(f26), n26)
+    return process_yoy_degrowth(df_25, df_26)
 
 
 @st.cache_data(show_spinner="Menyiapkan data simulasi...")
