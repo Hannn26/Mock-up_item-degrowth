@@ -79,12 +79,12 @@ def clean_column_names(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     out.columns = cleaned_cols
 
-    # Map common case/spacing variations to canonical ERP column names
+    # Map common case/spacing/underscore variations to canonical ERP column names
     canonical = KEY_COLS + OPTIONAL_ID_COLS + ALL_NUMERIC_COLS
-    canonical_lookup = {c.lower().replace(" ", ""): c for c in canonical}
+    canonical_lookup = {re.sub(r"[\s_]+", "", c.lower()): c for c in canonical}
     rename_map: dict[str, str] = {}
     for col in out.columns:
-        key = col.lower().replace(" ", "")
+        key = re.sub(r"[\s_]+", "", col.lower())
         if key in canonical_lookup and col != canonical_lookup[key]:
             rename_map[col] = canonical_lookup[key]
     if rename_map:
@@ -127,6 +127,11 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
     code_cols = {"Store", "cat-1", "Prod cd", "Barcode", "Vendor"}
     for col in KEY_COLS + OPTIONAL_ID_COLS:
+        if col == "Prod nm":
+            # Preserve original Prod nm values without stripping or modifying text
+            if out[col].isna().any():
+                out[col] = out[col].fillna("")
+            continue
         if col in code_cols:
             out[col] = _clean_code_series(out[col])
         else:
@@ -147,20 +152,34 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def load_file(file_source: Any) -> pd.DataFrame:
+def load_file(file_source: Any, drop_last_row: bool = False) -> pd.DataFrame:
     """Load an Excel (.xlsx/.xls) or CSV (.csv) file from a path or Streamlit UploadedFile."""
     if isinstance(file_source, (str, Path)):
         path = Path(file_source)
         suffix = path.suffix.lower()
         if suffix == ".csv":
-            return _read_csv_flexible(path)
-        return pd.read_excel(path, engine="openpyxl")
+            df = _read_csv_flexible(path)
+            is_excel = False
+        else:
+            df = pd.read_excel(path, engine="openpyxl")
+            is_excel = True
+    else:
+        # Streamlit UploadedFile / BytesIO
+        if hasattr(file_source, "seek"):
+            file_source.seek(0)
+        filename = getattr(file_source, "name", "").lower()
+        if filename.endswith(".csv"):
+            df = _read_csv_flexible(file_source)
+            is_excel = False
+        else:
+            df = pd.read_excel(file_source, engine="openpyxl")
+            is_excel = True
 
-    # Streamlit UploadedFile
-    filename = getattr(file_source, "name", "").lower()
-    if filename.endswith(".csv"):
-        return _read_csv_flexible(file_source)
-    return pd.read_excel(file_source, engine="openpyxl")
+    df = df.dropna(how="all").reset_index(drop=True)
+    if drop_last_row and is_excel and len(df) > 1:
+        # Remove the trailing summary/total row from uploaded Excel tables
+        df = df.iloc[:-1].reset_index(drop=True)
+    return df
 
 
 def _read_csv_flexible(source: Any) -> pd.DataFrame:

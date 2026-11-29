@@ -77,16 +77,19 @@ st.markdown(
 )
 
 
-@st.cache_data(show_spinner="Memuat dan memproses data...")
+@st.cache_data(show_spinner="Memuat dan memproses data lokal...")
 def _load_local(path_2025: str, path_2026: str, mtime_25: float, mtime_26: float) -> pd.DataFrame:
     return process_yoy_degrowth(load_file(Path(path_2025)), load_file(Path(path_2026)))
 
 
-@st.cache_data(show_spinner="Memproses file yang diunggah...")
-def _load_uploaded(b25: bytes, n25: str, b26: bytes, n26: str, key: str) -> pd.DataFrame:
+@st.cache_data(show_spinner="Memproses 2 file yang diunggah...")
+def _load_uploaded(b25: bytes, n25: str, b26: bytes, n26: str, digest: str) -> pd.DataFrame:
     f25, f26 = io.BytesIO(b25), io.BytesIO(b26)
     f25.name, f26.name = n25, n26
-    return process_yoy_degrowth(load_file(f25), load_file(f26))
+    return process_yoy_degrowth(
+        load_file(f25, drop_last_row=True),
+        load_file(f26, drop_last_row=True),
+    )
 
 
 @st.cache_data(show_spinner="Menyiapkan data simulasi...")
@@ -118,49 +121,59 @@ def _render_kpi_card(label: str, value: str, subtext: str, tone: str = "neu") ->
 def main() -> None:
     local_2025, local_2026 = find_local_data_files(Path(__file__).resolve().parent)
 
-    # --- Sidebar: Data Source & Simplified Filters ---
+    # --- Sidebar: Data Source ---
     with st.sidebar:
-        st.header("⚙️ Pengaturan & Filter")
+        st.header("📂 Sumber Data")
+        uploaded_2025 = st.file_uploader(
+            "File 1: Oktober 2025 (Baseline)",
+            type=["xlsx", "csv"],
+            key="upload_2025",
+        )
+        uploaded_2026 = st.file_uploader(
+            "File 2: Oktober 2026 (Current)",
+            type=["xlsx", "csv"],
+            key="upload_2026",
+        )
 
-        with st.expander("📁 Upload / Ganti File Data", expanded=False):
-            uploaded_2025 = st.file_uploader(
-                "File Oktober 2025 (Baseline)",
-                type=["xlsx", "csv"],
-                key="upload_2025",
-            )
-            uploaded_2026 = st.file_uploader(
-                "File Oktober 2026 (Current)",
-                type=["xlsx", "csv"],
-                key="upload_2026",
-            )
+        both_uploaded = uploaded_2025 is not None and uploaded_2026 is not None
+        one_uploaded = (uploaded_2025 is not None) ^ (uploaded_2026 is not None)
 
         use_mock = st.toggle(
             "Mode Simulasi (Mock Data)",
             value=False,
-            help="Gunakan data simulasi Taman Surya untuk mencoba seluruh fitur degrowth.",
+            disabled=both_uploaded,
+            help="Nonaktif otomatis saat 2 file diunggah.",
         )
 
-    if use_mock:
-        df_all = _load_mock()
-        source_label = "Mock Dataset (TAMAN SURYA)"
-    elif uploaded_2025 is not None and uploaded_2026 is not None:
+        if st.button("🔄 Muat Ulang Data", width="stretch"):
+            st.cache_data.clear()
+            st.rerun()
+
+    # Uploaded files ALWAYS take priority when both are provided
+    if both_uploaded:
         b25, b26 = uploaded_2025.getvalue(), uploaded_2026.getvalue()
-        digest = hashlib.md5(b25[:4096] + b26[:4096]).hexdigest()
+        digest = hashlib.md5(b25 + b26).hexdigest()
         df_all = _load_uploaded(b25, uploaded_2025.name, b26, uploaded_2026.name, digest)
         source_label = f"Upload: {uploaded_2025.name} & {uploaded_2026.name}"
+        source_key = f"up_{digest[:12]}"
+        is_mock_active = False
+    elif use_mock:
+        df_all = _load_mock()
+        source_label = "Mock Dataset (TAMAN SURYA)"
+        source_key = "mock"
+        is_mock_active = True
     elif local_2025 and local_2026:
-        if (uploaded_2025 is not None) ^ (uploaded_2026 is not None):
-            st.sidebar.warning("Unggah kedua file (2025 & 2026) untuk mengganti data lokal.")
-        df_all = _load_local(
-            str(local_2025),
-            str(local_2026),
-            local_2025.stat().st_mtime,
-            local_2026.stat().st_mtime,
-        )
+        mtime_25 = local_2025.stat().st_mtime
+        mtime_26 = local_2026.stat().st_mtime
+        df_all = _load_local(str(local_2025), str(local_2026), mtime_25, mtime_26)
         source_label = f"Lokal: {local_2025.name} & {local_2026.name}"
+        source_key = f"loc_{int(mtime_25)}_{int(mtime_26)}"
+        is_mock_active = False
     else:
         df_all = _load_mock()
-        source_label = "Mock Dataset (Fallback)"
+        source_label = "Mock Dataset (Fallback Otomatis)"
+        source_key = "mock_fallback"
+        is_mock_active = True
 
     if df_all is None or df_all.empty:
         st.error("Data kosong atau gagal dimuat.")
@@ -172,30 +185,75 @@ def main() -> None:
     st.title(f"📉 Analisis Item Degrowth YoY — {store_title}")
     st.caption("Perbandingan Penjualan Ritel **Oktober 2025 (Baseline)** vs **Oktober 2026 (Current)**")
 
-    with st.sidebar:
-        st.caption(f"**Sumber:** {source_label}")
-        st.divider()
+    if one_uploaded:
+        missing_label = "File 2: Oktober 2026" if uploaded_2025 is not None else "File 1: Oktober 2025"
+        st.warning(
+            f"Anda baru mengunggah 1 file. Silakan unggah **{missing_label}** di sidebar agar dashboard menggunakan data upload Anda."
+        )
 
-        # Show store filter only if multi-store file is uploaded
+    if is_mock_active:
+        st.info("Saat ini dashboard sedang menampilkan **Mode Simulasi (Mock Data)**.")
+    elif int(df_all["Is Degrowth"].sum()) == 0:
+        st.info(
+            f"Sumber aktif (`{source_label}`) memiliki angka penjualan yang sama antara Oktober 2025 dan Oktober 2026 (`0` item degrowth). "
+            "Unggah file Oktober 2026 yang berbeda di sidebar atau aktifkan **Mode Simulasi (Mock Data)** untuk melihat simulasi grafik degrowth."
+        )
+
+    # --- Sidebar: Filters (keyed per data source so new uploads never retain stale selections) ---
+    with st.sidebar:
+        st.success(f"**Aktif:** {source_label}\n\nTotal baris: **{len(df_all):,}**")
+        if both_uploaded and (
+            uploaded_2025.name.lower().endswith((".xlsx", ".xls"))
+            or uploaded_2026.name.lower().endswith((".xlsx", ".xls"))
+        ):
+            st.caption("ℹ️ Baris terakhir (Total) pada file Excel upload otomatis dihapus.")
+        st.divider()
+        st.header("🔍 Filter")
+
         if len(stores) > 1:
-            sel_stores = st.multiselect("Cabang Toko", options=stores, default=stores)
+            sel_stores = st.multiselect(
+                "Cabang Toko",
+                options=stores,
+                default=stores,
+                key=f"stores_{source_key}",
+            )
         else:
             sel_stores = stores
 
         cat_opts = sorted(df_all["cat-1 nm"].unique().tolist())
-        sel_cats = st.multiselect("Kategori (`cat-1 nm`)", options=cat_opts, placeholder="Semua Kategori")
+        sel_cats = st.multiselect(
+            "Kategori (`cat-1 nm`)",
+            options=cat_opts,
+            placeholder="Semua Kategori",
+            key=f"cats_{source_key}",
+        )
 
         ven_opts = sorted(df_all["Ven nm"].unique().tolist())
-        sel_vendors = st.multiselect("Pemasok (`Ven nm`)", options=ven_opts, placeholder="Semua Pemasok")
+        sel_vendors = st.multiselect(
+            "Pemasok (`Ven nm`)",
+            options=ven_opts,
+            placeholder="Semua Pemasok",
+            key=f"vendors_{source_key}",
+        )
 
         trade_opts = sorted(df_all["Trade type"].unique().tolist())
         if len(trade_opts) > 1:
-            sel_trades = st.multiselect("Tipe Transaksi", options=trade_opts, default=trade_opts)
+            sel_trades = st.multiselect(
+                "Tipe Transaksi",
+                options=trade_opts,
+                default=trade_opts,
+                key=f"trades_{source_key}",
+            )
         else:
             sel_trades = trade_opts
 
         available_rc = [rc for rc in ROOT_CAUSE_ORDER if rc in set(df_all["Root-Cause Tag"])] or ROOT_CAUSE_ORDER
-        sel_root_causes = st.multiselect("Root-Cause Tag", options=available_rc, default=available_rc)
+        sel_root_causes = st.multiselect(
+            "Root-Cause Tag",
+            options=available_rc,
+            default=available_rc,
+            key=f"rc_{source_key}",
+        )
 
         degrowth_base = df_all[df_all["Is Degrowth"]]
         max_loss_abs = float(degrowth_base["Net Sale Diff"].abs().max()) if not degrowth_base.empty else 0.0
@@ -208,6 +266,7 @@ def main() -> None:
                 value=0.0,
                 step=min(step_val, max_loss_abs),
                 format="Rp %,.0f",
+                key=f"loss_{source_key}",
             )
         else:
             min_loss_nominal = 0.0
@@ -219,12 +278,7 @@ def main() -> None:
             value=0.0,
             step=5.0,
             format="%.0f%%",
-        )
-
-    if int(df_all["Is Degrowth"].sum()) == 0:
-        st.info(
-            "File Oktober 2025 dan Oktober 2026 saat ini memiliki angka penjualan yang sama (`0` item degrowth). "
-            "Aktifkan **Mode Simulasi (Mock Data)** di sidebar atau unggah file Oktober 2026 terbaru untuk melihat analisis degrowth."
+            key=f"pct_{source_key}",
         )
 
     # Apply filters
